@@ -3,7 +3,7 @@
 A home-screen web app that reads **CBR and CBZ** comics from your **Google Drive**.
 
 - Browse Drive folders (My Drive and Shared with me) and tap a comic to open it
-- Opened comics are saved on the phone, so they open instantly and work offline
+- Streaming (default): comics opened from Drive are removed from the phone after you move on, keeping only the last 1, 3 or 10. Your page is remembered. Choose "Keep every comic" in Settings to save them all for offline reading
 - Library with covers, a "Continue reading" card, and your page saved for every comic
 - Page-by-page mode: swipe or tap the left/right edge to turn pages, pinch or double-tap to zoom, switch between whole page and fit width
 - Vertical scroll mode (webtoon style) with pinch zoom

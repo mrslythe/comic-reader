@@ -2,7 +2,7 @@ import * as db from './db.js';
 import * as drive from './drive.js';
 import { Reader } from './reader.js';
 
-const VERSION = '1.0.1';
+const VERSION = '1.1.0';
 const $ = (id) => document.getElementById(id);
 const views = ['library', 'drive', 'settings', 'reader'];
 
@@ -15,7 +15,43 @@ const settings = {
   set mode(v) { localStorage.setItem('panels.mode', v); },
   get fit() { return localStorage.getItem('panels.fit') || 'contain'; },
   set fit(v) { localStorage.setItem('panels.fit', v); },
+  // Comics opened from Drive: 'all' keeps every one on the phone;
+  // a number streams them and keeps only that many recent ones.
+  get keep() { return localStorage.getItem('panels.keep') || '3'; },
+  set keep(v) { localStorage.setItem('panels.keep', v); },
 };
+
+// Reading position of Drive comics, kept after a streamed comic is removed
+// so opening it again picks up on the same page.
+const progress = {
+  all() {
+    try { return JSON.parse(localStorage.getItem('panels.progress') || '{}'); } catch { return {}; }
+  },
+  get(driveId) { return this.all()[driveId] || null; },
+  remember(comic) {
+    if (!comic?.driveId || !comic.lastReadAt) return;
+    const all = this.all();
+    all[comic.driveId] = { page: comic.page, mode: comic.mode, fit: comic.fit, lastReadAt: comic.lastReadAt };
+    localStorage.setItem('panels.progress', JSON.stringify(all));
+  },
+};
+
+// Remove streamed comics beyond the number to keep. Never removes keepId or the open comic.
+async function trimStreamed(keepId) {
+  if (settings.keep === 'all') return 0;
+  const limit = Math.max(1, parseInt(settings.keep, 10) || 1);
+  const streamed = (await db.allComics())
+    .filter((c) => c.streamed)
+    .sort((a, b) => (b.id === keepId) - (a.id === keepId) || (b.lastReadAt || b.addedAt) - (a.lastReadAt || a.addedAt));
+  let removed = 0;
+  for (const c of streamed.slice(limit)) {
+    if (c.id === keepId || c.id === reader.comic?.id) continue;
+    progress.remember(c);
+    await db.deleteComic(c.id);
+    removed++;
+  }
+  return removed;
+}
 
 // ---------- helpers ----------
 function show(name) {
@@ -160,6 +196,7 @@ async function renderLibrary() {
       el('div', { class: 'cover' },
         el('img', { src: coverUrl(c), alt: '', loading: 'lazy' }),
         !c.lastReadAt ? el('span', { class: 'badge' }, 'New') : finished ? el('span', { class: 'badge' }, 'Read') : null,
+        c.streamed ? el('span', { class: 'badge streamed' }, 'Streamed') : null,
         progressBar(c)),
       el('div', { class: 'name' }, c.name),
       el('button', {
@@ -167,6 +204,7 @@ async function renderLibrary() {
         onclick: async (e) => {
           e.stopPropagation();
           if (!confirm(`Remove "${c.name}" from this phone? It stays in your Google Drive.`)) return;
+          progress.remember(c);
           await db.deleteComic(c.id);
           renderLibrary();
         },
@@ -283,14 +321,14 @@ async function renderDrive(folderId) {
   try {
     const [items, comics] = await Promise.all([drive.listFolder(folderId), db.allComics()]);
     if (crumbs[crumbs.length - 1]?.id !== folderId) return; // user navigated away
-    const saved = new Set(comics.map((c) => c.driveId).filter(Boolean));
+    const onPhone = new Map(comics.filter((c) => c.driveId).map((c) => [c.driveId, c]));
     currentItems = items;
     list.textContent = '';
     for (const item of items) {
-      list.append(item.isFolder ? folderRow(item) : comicRow(item, saved.has(item.id)));
+      list.append(item.isFolder ? folderRow(item) : comicRow(item, onPhone.get(item.id)));
     }
     $('drive-empty').hidden = items.length > 0;
-    const notSaved = items.filter((i) => !i.isFolder && !saved.has(i.id));
+    const notSaved = items.filter((i) => !i.isFolder && (!onPhone.has(i.id) || onPhone.get(i.id).streamed));
     $('btn-drive-all').hidden = notSaved.length < 2;
   } catch (err) {
     handleDriveError(err);
@@ -324,18 +362,21 @@ function folderRow(item) {
   }, ico, el('div', { class: 'main' }, el('div', { class: 'title' }, item.name)), el('span', { class: 'state' }, '›'));
 }
 
-function comicRow(item, isSaved) {
+function comicRow(item, local) {
   const ico = el('div', { class: 'ico comic' });
   ico.innerHTML = BOOK_ICON;
+  const read = progress.get(item.id);
+  const state = !local ? (read ? `p. ${read.page + 1}` : '') : local.streamed ? 'Streamed' : '✓ Saved';
   return el('li', { onclick: () => openDriveComic(item) },
     ico,
     el('div', { class: 'main' },
       el('div', { class: 'title' }, item.name.replace(/\.(cbr|cbz|rar|zip)$/i, '')),
       el('div', { class: 'sub' }, [item.name.split('.').pop().toUpperCase(), formatSize(item.size)].filter(Boolean).join(' · '))),
-    el('span', { class: 'state' + (isSaved ? ' saved' : '') }, isSaved ? '✓ Saved' : '↓'));
+    el('span', { class: 'state' + (local && !local.streamed ? ' saved' : '') }, state));
 }
 
-async function downloadAndImport(item, label) {
+// keep: true stores the comic for good; false streams it (removed later by trimStreamed).
+async function downloadAndImport(item, label, keep = settings.keep === 'all') {
   const id = 'drive:' + item.id;
   const signal = overlay.open(label || item.name);
   try {
@@ -348,6 +389,9 @@ async function downloadAndImport(item, label) {
       if (signal.aborted) throw new DOMException('Cancelled', 'AbortError');
       overlay.update(m, 0.6 + p * 0.4);
     });
+    // Pick up where this comic was left last time, if it was streamed before.
+    const read = progress.get(item.id);
+    await db.updateComic(id, { streamed: !keep, ...(read && { page: read.page, mode: read.mode, fit: read.fit, lastReadAt: read.lastReadAt }) });
     return id;
   } catch (err) {
     await db.deleteComic(id).catch(() => {});
@@ -361,7 +405,8 @@ async function openDriveComic(item) {
   const existing = await db.getComic('drive:' + item.id);
   if (existing) { go('#/read/' + encodeURIComponent(existing.id)); return; }
   try {
-    const id = await downloadAndImport(item);
+    const id = await downloadAndImport(item, settings.keep === 'all' ? item.name : 'Streaming ' + item.name);
+    await trimStreamed(id);
     go('#/read/' + encodeURIComponent(id));
   } catch (err) {
     if (err.name === 'AbortError') return;
@@ -372,15 +417,20 @@ async function openDriveComic(item) {
 
 $('btn-drive-all').addEventListener('click', async () => {
   const comics = await db.allComics();
-  const saved = new Set(comics.map((c) => c.driveId));
-  const todo = currentItems.filter((i) => !i.isFolder && !saved.has(i.id));
-  if (!todo.length) return;
+  const saved = new Set(comics.filter((c) => !c.streamed).map((c) => c.driveId));
+  // Streamed comics already on the phone just become kept: no new download.
+  for (const c of comics) {
+    if (c.streamed && currentItems.some((i) => i.id === c.driveId)) await db.updateComic(c.id, { streamed: false });
+  }
+  const onPhone = new Set(comics.map((c) => c.driveId));
+  const todo = currentItems.filter((i) => !i.isFolder && !saved.has(i.id) && !onPhone.has(i.id));
+  if (!todo.length) { toast('Every comic in this folder is saved'); render(); return; }
   const total = todo.reduce((s, i) => s + i.size, 0);
   if (!confirm(`Download ${todo.length} comics (${formatSize(total)}) to this phone?`)) return;
   let ok = 0;
   for (let n = 0; n < todo.length; n++) {
     try {
-      await downloadAndImport(todo[n], `${n + 1} of ${todo.length}: ${todo[n].name}`);
+      await downloadAndImport(todo[n], `${n + 1} of ${todo.length}: ${todo[n].name}`, true);
       ok++;
     } catch (err) {
       if (err.name === 'AbortError') break;
@@ -404,10 +454,13 @@ async function renderSettings() {
   $('btn-signout').hidden = !drive.isSignedIn() && !drive.accountEmail();
   $('default-mode').value = settings.mode;
   $('default-fit').value = settings.fit;
+  $('keep-mode').value = settings.keep;
   $('version').textContent = 'Panels ' + VERSION;
 
   const comics = await db.allComics();
-  let text = `${comics.length} comic${comics.length === 1 ? '' : 's'} saved.`;
+  const streamedCount = comics.filter((c) => c.streamed).length;
+  let text = `${comics.length - streamedCount} comic${comics.length - streamedCount === 1 ? '' : 's'} saved`
+    + (streamedCount ? `, ${streamedCount} streamed.` : '.');
   if (navigator.storage?.estimate) {
     const { usage, quota } = await navigator.storage.estimate();
     text += ` Using ${formatSize(usage)}` + (quota ? ` of about ${formatSize(quota)} available.` : '.');
@@ -428,8 +481,15 @@ $('btn-save-client').addEventListener('click', () => {
 $('btn-signout').addEventListener('click', () => { drive.signOut(); renderSettings(); toast('Signed out'); });
 $('default-mode').addEventListener('change', (e) => { settings.mode = e.target.value; });
 $('default-fit').addEventListener('change', (e) => { settings.fit = e.target.value; });
+$('keep-mode').addEventListener('change', async (e) => {
+  settings.keep = e.target.value;
+  const removed = await trimStreamed();
+  if (removed) toast(`Removed ${removed} streamed comic${removed === 1 ? '' : 's'}`);
+  renderSettings();
+});
 $('btn-clear').addEventListener('click', async () => {
   if (!confirm('Remove every downloaded comic from this phone? Your Google Drive files are not touched.')) return;
+  (await db.allComics()).forEach((c) => progress.remember(c));
   await db.clearAll();
   renderSettings();
   toast('All comics removed');

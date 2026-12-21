@@ -111,6 +111,15 @@
       </div>
       <div class="panel">
         <h3>Storage on this phone</h3>
+        <label class="row">Comics opened from Drive
+          <select id="keep-mode">
+            <option value="1">Stream, keep only the last one</option>
+            <option value="3">Stream, keep the last 3</option>
+            <option value="10">Stream, keep the last 10</option>
+            <option value="all">Keep every comic on the phone</option>
+          </select>
+        </label>
+        <p class="muted small">Streaming opens a comic straight from Google Drive and removes it from the phone after you've moved on. Your page is remembered either way. "Get all" in a Drive folder always keeps comics for offline reading.</p>
         <p id="storage-status" class="muted"></p>
         <button class="btn danger" id="btn-clear">Remove all downloaded comics</button>
       </div>

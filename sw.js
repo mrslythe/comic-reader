@@ -1,5 +1,5 @@
 // Offline support: keeps the app itself cached. Comics live in IndexedDB.
-const CACHE = 'panels-v1.0.1';
+const CACHE = 'panels-v1.1.0';
 const SHELL = [
   './',
   'index.html',
