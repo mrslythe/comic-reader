@@ -16,8 +16,11 @@ export function redirectUri() {
   return location.origin + location.pathname.replace(/index\.html$/, '');
 }
 
+// Built-in Client ID for this site. Settings can override it.
+const DEFAULT_CLIENT_ID = '910551170495-dhhbm4f87mbis5ffji0sde1sapol0s7q.apps.googleusercontent.com';
+
 export function getClientId() {
-  return (localStorage.getItem(LS.clientId) || '').trim();
+  return (localStorage.getItem(LS.clientId) || '').trim() || DEFAULT_CLIENT_ID;
 }
 
 export function setClientId(id) {

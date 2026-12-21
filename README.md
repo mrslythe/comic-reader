@@ -32,13 +32,12 @@ After a minute the app is live at `https://mrslythe.github.io/comic-reader/`.
    - **Authorized redirect URIs**: `https://mrslythe.github.io/comic-reader/` (with the slash at the end)
    - Press **Create** and copy the **Client ID** (it ends in `.apps.googleusercontent.com`).
 
-The app's Settings screen shows the exact origin and redirect URI to paste, with Copy buttons.
+This site's Client ID is already built into `js/drive.js`. To use a different one, paste it in the app's Settings, which also shows the exact origin and redirect URI with Copy buttons.
 
 ### 3. Install it on your iPhone
 1. Open the app's address in **Safari**.
 2. Tap **Share → Add to Home Screen**.
-3. Open **Panels** from the home screen, go to **Settings** (gear icon), paste the Client ID and press **Save**.
-4. Tap **Google Drive**, sign in, and open a comic.
+3. Open **Panels** from the home screen and tap **Google Drive**, sign in, and open a comic.
 
 Because the app is in Google's "testing" mode for your personal use, Google shows a "Google hasn't verified this app" screen. Tap **Continue**. Google sign-ins from browser apps last one hour. After that, the app asks you to sign in again the next time you browse Drive. Comics already saved on the phone never need a sign-in.
 

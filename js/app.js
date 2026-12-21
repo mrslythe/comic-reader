@@ -2,7 +2,7 @@ import * as db from './db.js';
 import * as drive from './drive.js';
 import { Reader } from './reader.js';
 
-const VERSION = '1.0.0';
+const VERSION = '1.0.1';
 const $ = (id) => document.getElementById(id);
 const views = ['library', 'drive', 'settings', 'reader'];
 
