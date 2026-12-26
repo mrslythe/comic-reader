@@ -2,7 +2,7 @@ import * as db from './db.js';
 import * as drive from './drive.js';
 import { Reader } from './reader.js';
 
-const VERSION = '1.1.0';
+const VERSION = '1.2.0';
 const $ = (id) => document.getElementById(id);
 const views = ['library', 'drive', 'settings', 'reader'];
 
@@ -31,7 +31,7 @@ const progress = {
   remember(comic) {
     if (!comic?.driveId || !comic.lastReadAt) return;
     const all = this.all();
-    all[comic.driveId] = { page: comic.page, mode: comic.mode, fit: comic.fit, lastReadAt: comic.lastReadAt };
+    all[comic.driveId] = { page: comic.page, pageCount: comic.pageCount, name: comic.name, mode: comic.mode, fit: comic.fit, lastReadAt: comic.lastReadAt };
     localStorage.setItem('panels.progress', JSON.stringify(all));
   },
 };
@@ -161,57 +161,224 @@ function progressBar(comic) {
   }));
 }
 
+// ----- Library folder: the Drive folder whose comics fill the Library -----
+const libFolder = {
+  get() {
+    try { return JSON.parse(localStorage.getItem('panels.libraryFolder') || 'null'); } catch { return null; }
+  },
+  set(folder) {
+    localStorage.setItem('panels.libraryFolder', JSON.stringify(folder));
+    localStorage.removeItem('panels.libraryCache');
+  },
+  // Last known list of the folder's comics, so the Library works offline and when signed out.
+  cache() {
+    try {
+      const c = JSON.parse(localStorage.getItem('panels.libraryCache') || 'null');
+      return c && c.folderId === this.get()?.id ? c : null;
+    } catch { return null; }
+  },
+  saveCache(items) {
+    localStorage.setItem('panels.libraryCache', JSON.stringify({ folderId: this.get()?.id, items, at: Date.now() }));
+  },
+};
+
+let libRefreshing = false;
+let libRefreshFailed = '';
+
+// Find the folder automatically from a comic already opened from Drive.
+async function guessLibraryFolder() {
+  const comics = (await db.allComics()).filter((c) => c.driveId);
+  const known = [
+    ...comics.map((c) => ({ id: c.driveId, t: c.lastReadAt || c.addedAt })),
+    ...Object.entries(progress.all()).map(([id, p]) => ({ id, t: p.lastReadAt || 0 })),
+  ].sort((a, b) => b.t - a.t);
+  if (!known.length) return null;
+  const folder = await drive.parentFolder(known[0].id);
+  if (folder) libFolder.set(folder);
+  return folder;
+}
+
+// Fetch the folder's comic list from Drive, then redraw the Library if it changed.
+async function refreshLibrary(force = false) {
+  if (libRefreshing || !drive.isSignedIn() || !navigator.onLine) return;
+  const cached = libFolder.cache();
+  if (!force && cached && Date.now() - cached.at < 60_000) return;
+  libRefreshing = true;
+  try {
+    let folder = libFolder.get();
+    if (!folder) folder = await guessLibraryFolder();
+    if (!folder) return;
+    const items = await drive.listComicsDeep(folder.id);
+    const changed = JSON.stringify(items) !== JSON.stringify(libFolder.cache()?.items);
+    libFolder.saveCache(items);
+    libRefreshFailed = '';
+    if (changed && !$('view-library').hidden) renderLibrary();
+  } catch (err) {
+    libRefreshFailed = err instanceof drive.AuthError ? 'auth' : 'error';
+    if (!$('view-library').hidden) renderLibrary();
+  } finally {
+    libRefreshing = false;
+  }
+}
+
+function hueFor(text) {
+  let h = 0;
+  for (const ch of text) h = (h * 31 + ch.charCodeAt(0)) % 360;
+  return h;
+}
+
+function placeholderStyle(name) {
+  const h = hueFor(name);
+  return `background:linear-gradient(160deg,hsl(${h} 45% 32%),hsl(${(h + 40) % 360} 50% 16%))`;
+}
+
+const nameCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+const displayName = (fileName) => fileName.replace(/\.(cbr|cbz|rar|zip)$/i, '').replace(/_+/g, ' ').trim();
+
+// Open a comic that is in the Library folder but not on the phone.
+async function openRemote(item) {
+  if (!navigator.onLine) { toast("You're offline, and this comic isn't saved on your phone.", 3500); return; }
+  if (!drive.isSignedIn()) {
+    if (confirm('Sign in to Google to open this comic?')) drive.signIn('#/library');
+    return;
+  }
+  try {
+    await openDriveComic(item, { rethrowAuth: true });
+  } catch (err) {
+    if (err instanceof drive.AuthError && confirm('Your Google sign-in has ended. Sign in again?')) drive.signIn('#/library');
+  }
+}
+
 async function renderLibrary() {
   show('library');
   coverUrls.splice(0).forEach((u) => URL.revokeObjectURL(u));
   const comics = await db.allComics();
-  comics.sort((a, b) => (b.lastReadAt || b.addedAt) - (a.lastReadAt || a.addedAt));
+  const folder = libFolder.get();
+  const remote = libFolder.cache()?.items || [];
+  const byDrive = new Map(comics.filter((c) => c.driveId).map((c) => [c.driveId, c]));
+  const read = progress.all();
 
-  if (!comics.length) editing = false;
+  // Build entries: one per comic in the folder, plus phone comics from elsewhere.
+  const entries = remote.map((item) => {
+    const local = byDrive.get(item.id);
+    if (local) return { local, group: item.group };
+    const p = read[item.id];
+    return {
+      remote: item, group: item.group, name: p?.name || displayName(item.name),
+      page: p?.page || 0, pageCount: p?.pageCount || 0, lastReadAt: p?.lastReadAt || 0,
+    };
+  });
+  const inFolder = new Set(remote.map((i) => i.id));
+  const others = comics.filter((c) => !c.driveId || !inFolder.has(c.driveId));
+  const otherGroup = remote.length ? 'Other comics on this phone' : '';
+  others.sort((a, b) => (b.lastReadAt || b.addedAt) - (a.lastReadAt || a.addedAt));
+  entries.push(...others.map((local) => ({ local, group: otherGroup })));
+  for (const e of entries) if (e.local) Object.assign(e, { name: e.local.name, page: e.local.page, pageCount: e.local.pageCount, lastReadAt: e.local.lastReadAt });
+
+  const anyLocal = comics.length > 0;
+  if (!anyLocal) editing = false;
   $('btn-edit').textContent = editing ? 'Done' : 'Edit';
-  $('btn-edit').hidden = !comics.length;
+  $('btn-edit').hidden = !anyLocal;
   $('library-grid').classList.toggle('editing', editing);
 
   // Continue reading: the most recent comic that has been started and not finished.
-  const current = comics.find((c) => c.lastReadAt && c.page < c.pageCount - 1);
+  const current = entries
+    .filter((e) => e.lastReadAt && (!e.pageCount || e.page < e.pageCount - 1))
+    .sort((a, b) => b.lastReadAt - a.lastReadAt)[0];
   const cont = $('continue');
   cont.textContent = '';
   if (current && !editing) {
-    cont.append(el('button', { class: 'continue btn-reset', style: 'width:100%;color:inherit;text-align:left', onclick: () => go('#/read/' + encodeURIComponent(current.id)) },
-      el('img', { src: coverUrl(current), alt: '' }),
+    const open = () => (current.local ? go('#/read/' + encodeURIComponent(current.local.id)) : openRemote(current.remote));
+    cont.append(el('button', { class: 'continue btn-reset', style: 'width:100%;color:inherit;text-align:left', onclick: open },
+      current.local
+        ? el('img', { src: coverUrl(current.local), alt: '' })
+        : el('div', { class: 'ph-cover', style: placeholderStyle(current.name) }, '☁'),
       el('div', { class: 'info' },
         el('div', { class: 'label' }, 'Continue reading'),
         el('div', { class: 'name' }, current.name),
-        el('div', { class: 'muted small' }, `Page ${current.page + 1} of ${current.pageCount}`),
+        el('div', { class: 'muted small' }, current.pageCount ? `Page ${current.page + 1} of ${current.pageCount}` : `Page ${current.page + 1}`),
         progressBar(current))));
   }
 
+  // Heading and status line.
+  $('library-title').textContent = folder ? folder.name : 'Library';
+  $('btn-lib-folder').hidden = !folder;
+  const note = $('library-note');
+  note.textContent = '';
+  if (folder && libRefreshFailed === 'auth') {
+    note.append('Sign in to see new comics in this folder. ', el('button', { class: 'link-btn', onclick: () => drive.signIn('#/library') }, 'Sign in'));
+  } else if (folder && !remote.length && !drive.isSignedIn()) {
+    note.append('Sign in to Google to list the comics in this folder. ', el('button', { class: 'link-btn', onclick: () => drive.signIn('#/library') }, 'Sign in'));
+  } else if (folder && !remote.length && libRefreshing) {
+    note.textContent = 'Loading your comics…';
+  }
+  note.hidden = !note.textContent;
+
+  // Group by subfolder: the folder itself first, then subfolders in name order.
+  const groups = new Map();
+  for (const e of entries) {
+    if (!groups.has(e.group)) groups.set(e.group, []);
+    groups.get(e.group).push(e);
+  }
+  const groupNames = [...groups.keys()].sort((a, b) => {
+    if (a === b) return 0;
+    if (a === '') return -1;
+    if (b === '') return 1;
+    if (a === otherGroup) return 1;
+    if (b === otherGroup) return -1;
+    return nameCollator.compare(a, b);
+  });
+
   const grid = $('library-grid');
   grid.textContent = '';
-  $('library-empty').hidden = comics.length > 0;
-  $('library-title').hidden = !comics.length;
-  for (const c of comics) {
-    const finished = c.lastReadAt && c.page >= c.pageCount - 1;
-    const card = el('div', { class: 'card', role: 'button', tabindex: '0' },
-      el('div', { class: 'cover' },
-        el('img', { src: coverUrl(c), alt: '', loading: 'lazy' }),
-        !c.lastReadAt ? el('span', { class: 'badge' }, 'New') : finished ? el('span', { class: 'badge' }, 'Read') : null,
-        c.streamed ? el('span', { class: 'badge streamed' }, 'Streamed') : null,
-        progressBar(c)),
-      el('div', { class: 'name' }, c.name),
-      el('button', {
-        class: 'delete', 'aria-label': 'Remove ' + c.name,
-        onclick: async (e) => {
-          e.stopPropagation();
-          if (!confirm(`Remove "${c.name}" from this phone? It stays in your Google Drive.`)) return;
-          progress.remember(c);
-          await db.deleteComic(c.id);
-          renderLibrary();
-        },
-      }, '×'));
-    card.addEventListener('click', () => { if (!editing) go('#/read/' + encodeURIComponent(c.id)); });
-    grid.append(card);
+  $('library-empty').hidden = entries.length > 0 || !!folder;
+  $('library-head').hidden = !entries.length && !folder;
+
+  for (const g of groupNames) {
+    const list = groups.get(g);
+    if (g !== otherGroup) list.sort((a, b) => nameCollator.compare(a.name, b.name));
+    if (g) grid.append(el('h3', { class: 'group-title', style: 'grid-column:1/-1' }, g));
+    for (const e of list) grid.append(e.local ? localCard(e.local) : remoteCard(e));
   }
+
+  refreshLibrary();
+}
+
+function localCard(c) {
+  const finished = c.lastReadAt && c.page >= c.pageCount - 1;
+  const card = el('div', { class: 'card', role: 'button', tabindex: '0' },
+    el('div', { class: 'cover' },
+      el('img', { src: coverUrl(c), alt: '', loading: 'lazy' }),
+      !c.lastReadAt ? el('span', { class: 'badge' }, 'New') : finished ? el('span', { class: 'badge' }, 'Read') : null,
+      c.streamed ? el('span', { class: 'badge streamed' }, 'Streamed') : null,
+      progressBar(c)),
+    el('div', { class: 'name' }, c.name),
+    el('button', {
+      class: 'delete', 'aria-label': 'Remove ' + c.name,
+      onclick: async (e) => {
+        e.stopPropagation();
+        if (!confirm(`Remove "${c.name}" from this phone? It stays in your Google Drive.`)) return;
+        progress.remember(c);
+        await db.deleteComic(c.id);
+        renderLibrary();
+      },
+    }, '×'));
+  card.addEventListener('click', () => { if (!editing) go('#/read/' + encodeURIComponent(c.id)); });
+  return card;
+}
+
+// A comic in the Library folder that isn't on the phone: tap to download it.
+function remoteCard(e) {
+  const finished = e.lastReadAt && e.pageCount && e.page >= e.pageCount - 1;
+  const card = el('div', { class: 'card remote', role: 'button', tabindex: '0' },
+    el('div', { class: 'cover' },
+      el('div', { class: 'ph', style: placeholderStyle(e.name) }, e.name),
+      el('span', { class: 'badge cloud', title: 'In Google Drive, not on this phone' }, '☁'),
+      finished ? el('span', { class: 'badge' }, 'Read') : null,
+      progressBar(e)),
+    el('div', { class: 'name' }, e.name));
+  card.addEventListener('click', () => { if (!editing) openRemote(e.remote); });
+  return card;
 }
 
 // Import from the Files app (works without Google too).
@@ -273,6 +440,25 @@ function showSignin(msg) {
   $('btn-drive-all').hidden = true;
 }
 
+// "Use as Library" bar for the folder being browsed.
+function renderLibBar() {
+  const here = crumbs[crumbs.length - 1];
+  const bar = $('drive-libbar');
+  bar.hidden = !here || ROOTS.some((r) => r.id === here.id);
+  if (bar.hidden) return;
+  const isLib = libFolder.get()?.id === here.id;
+  $('drive-libbar-text').textContent = isLib ? 'This folder is your Library' : 'Show this folder in your Library?';
+  $('btn-set-library').hidden = isLib;
+}
+
+$('btn-set-library').addEventListener('click', () => {
+  const here = crumbs[crumbs.length - 1];
+  if (!here) return;
+  libFolder.set({ id: here.id, name: here.name });
+  renderLibBar();
+  toast(`Your Library now shows every comic in "${here.name}"`, 3500);
+});
+
 $('btn-signin').addEventListener('click', () => {
   if (!drive.getClientId()) { go('#/settings'); toast('Add your Google Client ID first'); return; }
   drive.signIn(location.hash || '#/drive');
@@ -291,12 +477,13 @@ async function renderDrive(folderId) {
     if (at >= 0) crumbs = crumbs.slice(0, at + 1);
     else {
       const root = ROOTS.find((r) => r.id === folderId);
-      if (root) crumbs = [root];
+      crumbs = [root || { id: folderId, name: libFolder.get()?.id === folderId ? libFolder.get().name : 'Folder' }];
     }
   }
   saveCrumbs();
   $('drive-title').textContent = crumbs.length ? crumbs[crumbs.length - 1].name : 'Google Drive';
   renderCrumbs();
+  renderLibBar();
 
   if (!drive.getClientId()) {
     showSignin('To browse Google Drive, first add your Google Client ID in Settings.');
@@ -401,7 +588,13 @@ async function downloadAndImport(item, label, keep = settings.keep === 'all') {
   }
 }
 
-async function openDriveComic(item) {
+async function openDriveComic(item, { rethrowAuth = false } = {}) {
+  // The first comic opened from a Drive folder makes that folder the Library.
+  const here = crumbs[crumbs.length - 1];
+  if (!libFolder.get() && !$('view-drive').hidden && here && !ROOTS.some((r) => r.id === here.id)) {
+    libFolder.set({ id: here.id, name: here.name });
+    toast(`Your Library now shows every comic in "${here.name}"`, 3500);
+  }
   const existing = await db.getComic('drive:' + item.id);
   if (existing) { go('#/read/' + encodeURIComponent(existing.id)); return; }
   try {
@@ -410,6 +603,7 @@ async function openDriveComic(item) {
     go('#/read/' + encodeURIComponent(id));
   } catch (err) {
     if (err.name === 'AbortError') return;
+    if (err instanceof drive.AuthError && rethrowAuth) throw err;
     if (err instanceof drive.AuthError) handleDriveError(err);
     else alert(`Couldn't open ${item.name}: ${err.message}`);
   }

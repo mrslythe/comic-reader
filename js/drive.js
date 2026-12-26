@@ -182,3 +182,34 @@ export async function download(fileId, expectedSize, onProgress, signal) {
   }
   return new Blob(chunks);
 }
+
+// Every comic in a folder and its subfolders (up to maxDepth levels down).
+// Each comic gets `group`: the subfolder path it sits in ('' for the folder itself).
+export async function listComicsDeep(folderId, maxDepth = 2, maxFolders = 80) {
+  const comics = [];
+  const queue = [{ id: folderId, group: '', depth: 0 }];
+  let folders = 0;
+  while (queue.length && folders < maxFolders) {
+    const { id, group, depth } = queue.shift();
+    folders++;
+    const items = await listFolder(id);
+    for (const item of items) {
+      if (item.isFolder) {
+        if (depth < maxDepth) queue.push({ id: item.id, group: group ? `${group} › ${item.name}` : item.name, depth: depth + 1 });
+      } else {
+        comics.push({ id: item.id, name: item.name, size: item.size, group });
+      }
+    }
+  }
+  return comics;
+}
+
+// The folder a file sits in, as { id, name }, or null.
+export async function parentFolder(fileId) {
+  const params = new URLSearchParams({ fields: 'parents', supportsAllDrives: 'true' });
+  const res = await authFetch(`${API}/files/${encodeURIComponent(fileId)}?${params}`);
+  const parentId = (await res.json()).parents?.[0];
+  if (!parentId) return null;
+  const meta = await getMeta(parentId);
+  return { id: parentId, name: meta.name };
+}
